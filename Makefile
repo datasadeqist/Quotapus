@@ -5,7 +5,10 @@ MIN      := 26.0
 # Ad-hoc signing ("-") works for an app you build yourself. macOS then asks once after each
 # rebuild before Quotapus can read the logins it saved. Sign with your own certificate to avoid that:
 # make install SIGN="Apple Development: Name (TEAMID)"
+# Use a certificate that is still valid with Apple: macOS blocks an app signed with a revoked one.
 SIGN     ?= -
+# Your own choice of certificate, kept out of git: a line such as  SIGN := <certificate SHA-1 or name>
+-include local.mk
 
 .PHONY: build install uninstall clean
 

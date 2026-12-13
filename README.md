@@ -9,16 +9,19 @@ A tiny macOS menu bar app that shows how much of your Claude Code usage limit ea
 - One small bar per account in the menu bar, filled by how much is used. It turns **orange** from 75% and **red** from 90%.
 - Hover for every account's percentage. Click for a native glass panel with the details.
 - Add as many accounts as you like. They stay after you switch accounts in Claude Code.
+- Hit a limit? Hover over another account and click **→** to sign Claude Code in to it. New Claude Code windows start on that account, no `/login`.
 
 ## What the panel shows
 
 For each account, the same numbers as Claude Code's `/usage`:
 
-- A ring with the tightest limit that applies now.
-- **Current session** and **Current week** bars, each with "% used" and when it resets.
+- One row per account, with a small ring for each of its own limits (**Session**, **Week**, and a per-model week such as **Fable**). The percent used is inside the ring.
+- Under the email, when the limit with the least room resets. Hover a ring for that limit's own reset time.
 - A green dot next to the account Claude Code is signed in to right now.
 
-Below the accounts: **Add account…**, **Refresh** (with the time of the last update), **Open at login** and **Quit**.
+Team limits are the same on every account, so they are shown once, in a **Team** row under the accounts.
+
+Below that: **Add account…**, **Refresh** (with the time of the last update), **Open at login** and **Quit**.
 
 ## Adding accounts
 
@@ -29,11 +32,20 @@ Two ways, use either:
 
 To remove an account, hover over its card and click the ×.
 
+## Switching the account Claude Code uses
+
+Hover over an account that is not the active one and click the **→** that appears. Quotapus writes that login where Claude Code reads it and the green dot moves. Then open a new Claude Code window: it starts signed in to that account, with `/status` showing it. Windows already open keep the account they started with.
+
+Two things to know:
+
+- Accounts added with **Add account…** before this feature existed only had permission to read usage. Remove such an account and add it again; the sign-in now asks for the same permissions as Claude Code's own `/login`.
+- Claude Code keeps one login at a time. A window left running on the old account will, when its login renews (every 8 hours or so), write that login back and become the active one again. Finish or close windows on the old account when you switch.
+
 ## How it works
 
 - Usage comes from the same Anthropic endpoint Claude Code's `/usage` reads (`api.anthropic.com/api/oauth/usage`).
-- Sign-in uses Claude Code's own OAuth flow (PKCE, a one-time `localhost` callback) and asks only for `user:profile`. Quotapus never runs Claude with your accounts.
-- Each account's login is kept in the macOS Keychain under the service `Quotapus`. Claude Code's own login is only read, never changed.
+- Sign-in uses Claude Code's own OAuth flow (PKCE, a one-time `localhost` callback) with the same permissions Claude Code's `/login` asks for, so a login added here can also run Claude Code. Quotapus itself only reads usage with it.
+- Each account's login is kept in the macOS Keychain under the service `Quotapus`. Claude Code's own login is read every 30 seconds and written only when you click **→**, with the same `security` command Claude Code uses, plus the matching `oauthAccount` record in `~/.claude.json` so `/status` names the right account.
 - Quotapus never renews the login Claude Code is using, because renewing a login another app holds can sign that app out. If Claude Code hasn't been opened for about 8 hours, that one account asks you to open Claude Code.
 
 ### How often it calls Claude

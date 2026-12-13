@@ -2,6 +2,8 @@
 // One bar per account shows how much of its usage limit is left. Click for the details.
 // Accounts are added by signing in to them in Claude Code (/login): Quotapus copies each login
 // into its own Keychain item, so it can keep reading usage after you switch to another account.
+// "Use in Claude Code" on an account writes that login back where Claude Code reads it, so a new
+// Claude Code window starts signed in to it with no /login.
 import AppKit
 import SwiftUI
 import ServiceManagement
@@ -13,8 +15,17 @@ let clientID = "9d1c250a-e61b-44d9-88ed-5944d1962f5e"   // Claude Code's OAuth c
 let tokenURL = URL(string: "https://platform.claude.com/v1/oauth/token")!
 let apiBase = "https://api.anthropic.com/api/oauth/"
 let service = "Quotapus"
+let claudeCodeService = "Claude Code-credentials"
+/// What Claude Code's own /login asks for. A login with fewer scopes (older Quotapus sign-ins asked
+/// only for user:profile) can read usage but cannot run Claude.
+let claudeCodeScopes = ["user:profile", "user:inference", "user:mcp_servers", "user:plugins",
+                        "user:file_upload", "user:sessions:claude_code"]
 
-struct Creds: Codable, Equatable { var access: String; var refresh: String; var expiresAt: Double }   // ms
+struct Creds: Codable, Equatable {
+    var access: String; var refresh: String; var expiresAt: Double   // ms
+    var scopes: [String]?                                            // nil: saved before scopes were kept
+    var runsClaude: Bool { scopes?.contains("user:inference") ?? true }   // unknown = assume a Claude Code login
+}
 
 struct Limit: Identifiable {
     let id = UUID(); let name: String; let used: Double; let resets: Date?; let active: Bool
@@ -32,6 +43,15 @@ struct Account: Identifiable {
         let on = limits.filter(\.active)
         return (on.isEmpty ? limits : on).map(\.left).min()
     }
+    /// Share used of the 5-hour session limit. The menu bar shows only this.
+    var sessionUsed: Double? { limits.first { $0.name == "Current session" }?.used }
+    /// Soonest weekly reset; the panel lists accounts by it.
+    var weeklyReset: Date? { limits.filter { $0.name.hasPrefix("Current week") }.compactMap(\.resets).min() }
+}
+
+/// Soonest weekly reset first; accounts without one go last.
+func byWeeklyReset(_ a: [Account]) -> [Account] {
+    a.sorted { ($0.weeklyReset ?? .distantFuture) < ($1.weeklyReset ?? .distantFuture) }
 }
 
 enum HTTPError: Error { case status(Int) }
@@ -70,7 +90,7 @@ enum Keychain {
     static func claudeCode() -> Creds? {
         let p = Process(); let pipe = Pipe()
         p.executableURL = URL(fileURLWithPath: "/usr/bin/security")
-        p.arguments = ["find-generic-password", "-s", "Claude Code-credentials", "-w"]
+        p.arguments = ["find-generic-password", "-s", claudeCodeService, "-w"]
         p.standardOutput = pipe; p.standardError = FileHandle.nullDevice
         guard (try? p.run()) != nil else { return nil }
         let data = pipe.fileHandleForReading.readDataToEndOfFile(); p.waitUntilExit()
@@ -78,8 +98,52 @@ enum Keychain {
               let j = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let o = j["claudeAiOauth"] as? [String: Any],
               let a = o["accessToken"] as? String, let r = o["refreshToken"] as? String else { return nil }
-        return Creds(access: a, refresh: r, expiresAt: (o["expiresAt"] as? Double) ?? 0)
+        return Creds(access: a, refresh: r, expiresAt: (o["expiresAt"] as? Double) ?? 0, scopes: o["scopes"] as? [String])
     }
+
+    /// Make Claude Code use this login: the same `security add-generic-password -U` call Claude Code
+    /// makes itself, so the item keeps the access rules Claude Code set on it.
+    static func setClaudeCode(_ c: Creds) -> Bool {
+        let o: [String: Any] = ["accessToken": c.access, "refreshToken": c.refresh, "expiresAt": c.expiresAt,
+                                "scopes": c.scopes ?? claudeCodeScopes]
+        // ponytail: subscriptionType and rateLimitTier are left out rather than guessed; Claude Code fills them in.
+        guard let d = try? JSONSerialization.data(withJSONObject: ["claudeAiOauth": o]),
+              let json = String(data: d, encoding: .utf8) else { return false }
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/security")
+        p.arguments = ["add-generic-password", "-U", "-s", claudeCodeService, "-a", NSUserName(), "-w", json]
+        p.standardOutput = FileHandle.nullDevice; p.standardError = FileHandle.nullDevice
+        guard (try? p.run()) != nil else { return false }
+        p.waitUntilExit()
+        return p.terminationStatus == 0
+    }
+}
+
+/// Claude Code shows the account and organization from `oauthAccount` in ~/.claude.json and does not
+/// refetch them when the login changes, so a switch rewrites that record from the profile.
+func writeClaudeCodeAccount(profile p: [String: Any]) {
+    let path = ("~/.claude.json" as NSString).expandingTildeInPath
+    guard let data = FileManager.default.contents(atPath: path),
+          var j = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+          let a = p["account"] as? [String: Any], let org = p["organization"] as? [String: Any] else { return }
+    var acct: [String: Any] = [
+        "accountUuid": a["uuid"] ?? "", "emailAddress": a["email"] ?? "", "organizationUuid": org["uuid"] ?? "",
+        "hasExtraUsageEnabled": org["has_extra_usage_enabled"] ?? false, "billingType": org["billing_type"] ?? "",
+        "accountCreatedAt": a["created_at"] ?? "", "subscriptionCreatedAt": org["subscription_created_at"] ?? NSNull(),
+        "ccOnboardingFlags": org["cc_onboarding_flags"] ?? [:], "claudeCodeTrialEndsAt": org["claude_code_trial_ends_at"] ?? NSNull(),
+        "claudeCodeTrialDurationDays": org["claude_code_trial_duration_days"] ?? NSNull(), "seatTier": org["seat_tier"] ?? NSNull(),
+        "displayName": a["display_name"] ?? "", "fullName": a["full_name"] ?? "", "profileFetchedAt": 0,
+        "organizationName": org["name"] ?? "", "organizationType": org["organization_type"] ?? "",
+        "userRateLimitTier": org["rate_limit_tier"] ?? NSNull(),
+    ]
+    if let old = j["oauthAccount"] as? [String: Any], (old["organizationUuid"] as? String) == (org["uuid"] as? String) {
+        for k in ["organizationRole", "workspaceRole", "organizationRateLimitTier"] { acct[k] = old[k] }
+    }
+    j["oauthAccount"] = acct
+    // ponytail: read-modify-write without a lock; a Claude Code write in the same instant wins, and that only
+    // leaves the old name on /status until the next switch.
+    guard let out = try? JSONSerialization.data(withJSONObject: j, options: [.prettyPrinted, .sortedKeys]) else { return }
+    try? out.write(to: URL(fileURLWithPath: path), options: .atomic)
 }
 
 // MARK: - Anthropic API
@@ -172,7 +236,7 @@ final class SignIn {
         c.queryItems = [.init(name: "code", value: "true"), .init(name: "client_id", value: clientID),
                         .init(name: "response_type", value: "code"),
                         .init(name: "redirect_uri", value: "http://localhost:\(port)/callback"),
-                        .init(name: "scope", value: "user:profile"),
+                        .init(name: "scope", value: claudeCodeScopes.joined(separator: " ")),
                         .init(name: "code_challenge", value: challenge), .init(name: "code_challenge_method", value: "S256"),
                         .init(name: "state", value: state)]
         let url = c.url!
@@ -214,7 +278,8 @@ final class SignIn {
         guard status == 200, let j = try JSONSerialization.jsonObject(with: d) as? [String: Any],
               let a = j["access_token"] as? String, let rt = j["refresh_token"] as? String else { throw HTTPError.status(status) }
         return Creds(access: a, refresh: rt,
-                     expiresAt: (Date().timeIntervalSince1970 + ((j["expires_in"] as? Double) ?? 3600)) * 1000)
+                     expiresAt: (Date().timeIntervalSince1970 + ((j["expires_in"] as? Double) ?? 3600)) * 1000,
+                     scopes: (j["scope"] as? String)?.split(separator: " ").map(String.init) ?? claudeCodeScopes)
     }
 
     func finish(_ c: Creds?) {
@@ -230,15 +295,18 @@ final class SignIn {
     @AppStorage("emails") var emailsRaw = ""          // account order, comma separated
     @Published var accounts: [Account] = []
     @Published var activeEmail: String?              // the account Claude Code is signed in to
+    @Published var switched: String?                 // account put into Claude Code by Quotapus; new windows use it
     @Published var updated: Date?
     @Published var loading = false
     @Published var showHint = false
     @Published var signingIn = false
     @Published var signInError: String?
+    @Published var maxPanelHeight: CGFloat = .infinity   // room on the menu bar's screen, set when the panel opens
     private var signIn: SignIn?
     @Published var openAtLogin = SMAppService.mainApp.status == .enabled
     var onChange: () -> Void = {}
-    private var lastSeen: Creds?                      // Claude Code's login the last time we looked
+    private var lastSeen: Creds?                      // Claude Code's login the last time we identified it
+    private var lookupRetryAt = Date.distantPast      // earliest next try after a failed lookup of that login
     /// After a failed call, leave that account alone for a while instead of retrying every cycle.
     private var pausedUntil: [String: Date] = [:]
 
@@ -274,6 +342,26 @@ final class SignIn {
     }
     func cancelSignIn() { signIn?.finish(nil); signIn = nil; signingIn = false }
 
+    /// Sign Claude Code in to this account. New Claude Code windows then start on it; open ones keep theirs.
+    func useInClaudeCode(_ email: String) async {
+        guard let i = accounts.firstIndex(where: { $0.email == email }), var c = Keychain.get(email) else { return }
+        guard c.runsClaude else {
+            accounts[i].error = "Added with an older Quotapus. Remove it and add it again to use it in Claude Code"; return
+        }
+        do {
+            // Hand Claude Code a fresh login, so its first call never has to renew one Quotapus just renewed.
+            if c.expiresAt / 1000 < Date().timeIntervalSince1970 + 600 { c = try await renew(c, who: email); Keychain.set(email, c) }
+            let p = try await getJSON("profile", c.access, who: email)
+            guard Keychain.setClaudeCode(c) else { accounts[i].error = "Couldn't write the Claude Code login"; return }
+            writeClaudeCodeAccount(profile: p)
+            lastSeen = c; activeEmail = email; switched = email; pausedUntil[email] = nil
+            if let j = accounts.firstIndex(where: { $0.email == email }) { accounts[j].error = nil }
+            onChange()
+        } catch {
+            if let j = accounts.firstIndex(where: { $0.email == email }) { accounts[j].error = "Couldn't switch. Sign in to it in Claude Code (/login) instead" }
+        }
+    }
+
     func remove(_ email: String) {
         Keychain.delete(email)
         accounts.removeAll { $0.email == email }
@@ -283,16 +371,22 @@ final class SignIn {
 
     /// Notice a new or renewed Claude Code login and save a copy. Returns true when an account was added.
     @discardableResult func syncClaudeCode() async -> Bool {
-        guard let cc = Keychain.claudeCode() else { activeEmail = nil; return false }
+        guard let cc = Keychain.claudeCode() else { activeEmail = nil; switched = nil; return false }
         if cc == lastSeen { return false }
+        defer { if activeEmail != switched { switched = nil } }   // Claude Code signed in elsewhere: hint is stale
         // Same login we already hold (matched by refresh token): no network needed.
         if let known = accounts.first(where: { Keychain.get($0.email)?.refresh == cc.refresh }) {
             Keychain.set(known.email, cc); activeEmail = known.email; lastSeen = cc; pausedUntil[known.email] = nil; return false
         }
-        lastSeen = cc   // look this login up once; a failed lookup waits for Claude Code's next change
+        // A failed lookup is tried again, at most every 2 minutes. It used to be remembered as seen, which
+        // left every account on "Open Claude Code to renew this login" until Claude Code's login changed.
+        guard Date() >= lookupRetryAt else { return false }
         guard cc.expiresAt / 1000 > Date().timeIntervalSince1970 + 30,
               let p = try? await getJSON("profile", cc.access, who: "claude-code"),
-              let email = (p["account"] as? [String: Any])?["email"] as? String else { activeEmail = nil; return false }
+              let email = (p["account"] as? [String: Any])?["email"] as? String else {
+            activeEmail = nil; lookupRetryAt = Date().addingTimeInterval(120); return false
+        }
+        lastSeen = cc; lookupRetryAt = .distantPast
         Keychain.set(email, cc); activeEmail = email; pausedUntil[email] = nil
         guard !accounts.contains(where: { $0.email == email }) else { return false }
         accounts.append(Account(email: email))
@@ -371,80 +465,116 @@ func resetText(_ d: Date) -> String {
 
 struct Ring: View {
     let used: Double?
+    var size: CGFloat = 38
     var body: some View {
+        let line: CGFloat = size < 36 ? 3.5 : 4
         ZStack {
-            Circle().stroke(Color.primary.opacity(0.1), lineWidth: 4)
+            Circle().stroke(Color.primary.opacity(0.1), lineWidth: line)
             if let used {
-                Circle().trim(from: 0, to: used / 100)
-                    .stroke(usedColor(used), style: StrokeStyle(lineWidth: 4, lineCap: .round))
+                Circle().trim(from: 0, to: min(used, 100) / 100)
+                    .stroke(usedColor(used), style: StrokeStyle(lineWidth: line, lineCap: .round))
                     .rotationEffect(.degrees(-90))
-                Text("\(Int(used.rounded()))%").font(.system(size: 11, weight: .semibold, design: .rounded).monospacedDigit())
+                Text("\(Int(used.rounded()))%")
+                    .font(.system(size: size < 36 ? 9.5 : 11, weight: .semibold, design: .rounded).monospacedDigit())
             } else {
                 Image(systemName: "exclamationmark").font(.system(size: 12, weight: .bold)).foregroundStyle(.secondary)
             }
         }
-        .frame(width: 38, height: 38)
+        .frame(width: size, height: size)
         .animation(.easeOut(duration: 0.4), value: used)
     }
 }
 
-struct Bar: View {
-    let used: Double
+/// Team limits are the same on every account, so the panel shows them once, under the accounts.
+func isTeam(_ l: Limit) -> Bool { l.name.hasPrefix("Team") }
+
+/// The word under a ring: "Session", "Week", the model of a per-model week ("Fable"), "Daily", "Weekly".
+func shortName(_ n: String) -> String {
+    if n == "Current session" { return "Session" }
+    if n == "Current week (all models)" { return "Week" }
+    if n.hasPrefix("Current week ("), n.hasSuffix(")") { return String(n.dropFirst(14).dropLast()) }
+    return n.replacingOccurrences(of: "Team_", with: "")
+}
+
+/// One limit as a small ring with the percent inside and its name under it. Hover shows the reset time.
+struct LimitRing: View {
+    let l: Limit
     var body: some View {
-        GeometryReader { g in
-            ZStack(alignment: .leading) {
-                Capsule().fill(Color.primary.opacity(0.1))
-                Capsule().fill(usedColor(used)).frame(width: used > 0 ? max(4, g.size.width * used / 100) : 0)
-            }
+        VStack(spacing: 2) {
+            Ring(used: l.used, size: 32)
+            Text(shortName(l.name)).font(.system(size: 9, weight: .medium)).foregroundStyle(.secondary).lineLimit(1)
         }
-        .frame(height: 5)
-        .animation(.easeOut(duration: 0.4), value: used)
+        .opacity(l.active ? 1 : 0.6)
+        .help(l.name + (l.resets.map { " · " + resetText($0) } ?? ""))
     }
 }
 
 struct AccountView: View {
-    let a: Account; let active: Bool; let remove: () -> Void
+    let a: Account; let active: Bool; let switched: Bool; let use: () -> Void; let remove: () -> Void
     @State private var hover = false
     var body: some View {
-        HStack(alignment: .top, spacing: 12) {
-            Ring(used: a.error == nil || !a.limits.isEmpty ? a.used : nil)
-            VStack(alignment: .leading, spacing: 7) {
+        let own = a.limits.filter { !isTeam($0) }
+        // Session and week resets, one under the other. A per-model week resets with the week; hover its ring.
+        let resets = own.filter { $0.resets != nil && ($0.name == "Current session" || $0.name == "Current week (all models)") }
+        HStack(spacing: 10) {
+            VStack(alignment: .leading, spacing: 3) {
                 HStack(spacing: 6) {
                     Text(a.email).font(.system(size: 13, weight: .semibold)).lineLimit(1).truncationMode(.middle)
                     if active {
                         Circle().fill(.green).frame(width: 6, height: 6).help("Claude Code is signed in to this account")
                     }
                     Spacer(minLength: 0)
+                    if !active {
+                        Button(action: use) { Image(systemName: "arrow.right.circle.fill").font(.system(size: 12)) }
+                            .buttonStyle(.plain).foregroundStyle(.tertiary).opacity(hover ? 1 : 0)
+                            .help("Use in Claude Code: new Claude Code windows start signed in to this account")
+                    }
                     Button(action: remove) { Image(systemName: "xmark.circle.fill").font(.system(size: 12)) }
                         .buttonStyle(.plain).foregroundStyle(.tertiary).opacity(hover ? 1 : 0)
                         .help("Remove this account from Quotapus")
-                }
-                ForEach(a.limits) { l in
-                    VStack(alignment: .leading, spacing: 3) {
-                        HStack(spacing: 4) {
-                            Text(l.name).font(.system(size: 11, weight: .medium))
-                            if let r = l.resets {
-                                Text("· \(resetText(r))").font(.system(size: 11)).foregroundStyle(.secondary)
-                            }
-                            Spacer()
-                            Text("\(Int(l.used.rounded()))% used").font(.system(size: 11, weight: .semibold).monospacedDigit())
-                                .foregroundStyle(l.used >= 75 ? usedColor(l.used) : .primary)
-                        }
-                        Bar(used: l.used)
-                    }
-                    .opacity(l.active ? 1 : 0.6)
                 }
                 if let e = a.error {
                     Label(e, systemImage: "exclamationmark.triangle.fill").font(.system(size: 11)).foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                 } else if a.limits.isEmpty {
                     Text("Checking…").font(.system(size: 11)).foregroundStyle(.secondary)
+                } else {
+                    ForEach(resets) { l in
+                        Text("\(shortName(l.name)) · \(resetText(l.resets!))")
+                            .font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1)
+                    }
+                }
+                if switched {
+                    Text("Open a new Claude Code window to use it. Windows already open keep their account.")
+                        .font(.system(size: 11)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 }
             }
+            ForEach(own) { LimitRing(l: $0) }
         }
         .padding(10)
         .background(RoundedRectangle(cornerRadius: 12).fill(Color.primary.opacity(hover ? 0.07 : 0.045)))
         .onHover { hover = $0 }
+    }
+}
+
+/// The team's limits, once for all accounts.
+struct TeamView: View {
+    let limits: [Limit]
+    var body: some View {
+        HStack(spacing: 10) {
+            VStack(alignment: .leading, spacing: 3) {
+                Text("Team").font(.system(size: 13, weight: .semibold))
+                ForEach(limits) { l in
+                    if let r = l.resets {
+                        Text("\(shortName(l.name)) · \(resetText(r))").font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1)
+                    }
+                }
+            }
+            Spacer(minLength: 0)
+            ForEach(limits) { LimitRing(l: $0) }
+        }
+        .padding(10)
+        .background(RoundedRectangle(cornerRadius: 12).fill(Color.primary.opacity(0.045)))
     }
 }
 
@@ -461,8 +591,20 @@ struct Panel: View {
                 Text("No accounts yet. Quotapus adds the account Claude Code is signed in to.")
                     .font(.system(size: 12)).foregroundStyle(.secondary).padding(.horizontal, 6)
             }
-            ForEach(m.accounts) { a in
-                AccountView(a: a, active: a.email == m.activeEmail) { m.remove(a.email) }
+            if !m.accounts.isEmpty {
+                // Scrolls only when the accounts don't fit the screen; otherwise it takes its natural height.
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 8) {
+                        ForEach(byWeeklyReset(m.accounts)) { a in
+                            AccountView(a: a, active: a.email == m.activeEmail, switched: a.email == m.switched,
+                                        use: { Task { await m.useInClaudeCode(a.email) } }, remove: { m.remove(a.email) })
+                        }
+                    }
+                }
+                // Taken from the first account that has them: they are the same on all.
+                if let team = m.accounts.map({ $0.limits.filter(isTeam) }).first(where: { !$0.isEmpty }) {
+                    TeamView(limits: team)
+                }
             }
             VStack(spacing: 0) {
                 IconRow(icon: "plus.circle", title: m.signingIn ? "Waiting for sign-in in Chrome…" : "Add account…",
@@ -490,6 +632,7 @@ struct Panel: View {
         }
         .padding(8)
         .frame(width: 340)
+        .frame(maxHeight: m.maxPanelHeight)
         .glassEffect(.regular, in: .rect(cornerRadius: 18))
         .shadow(color: .black.opacity(0.22), radius: 14, y: 6)
         .padding(shadowRoom)
@@ -549,9 +692,10 @@ final class AnchoredPanel: NSPanel {
             b.toolTip = "Quotapus: sign in to Claude Code to add an account"
             return
         }
-        b.image = bars(model.accounts.map(\.used))
-        b.toolTip = model.accounts.map { a in
-            "\(a.email): " + (a.used.map { "\(Int($0.rounded()))% used" } ?? (a.error ?? "checking"))
+        let sorted = byWeeklyReset(model.accounts)
+        b.image = bars(sorted.map(\.sessionUsed))
+        b.toolTip = sorted.map { a in
+            "\(a.email): " + (a.sessionUsed.map { "session \(Int($0.rounded()))% used" } ?? (a.error ?? "checking"))
         }.joined(separator: "\n")
     }
 
@@ -586,6 +730,8 @@ final class AnchoredPanel: NSPanel {
         let right = min(icon.midX + width / 2, screen.visibleFrame.maxX - 6) + shadowRoom
         panel.topRight = NSPoint(x: max(right, screen.visibleFrame.minX + width + 6 + shadowRoom),
                                  y: screen.visibleFrame.maxY - 4 + shadowRoom)
+        model.maxPanelHeight = screen.visibleFrame.height - 8   // 4 pt clear of the menu bar and of the bottom
+        panel.contentViewController!.view.layoutSubtreeIfNeeded()
         panel.setFrame(NSRect(origin: .zero, size: panel.contentViewController!.preferredContentSize), display: false)
         panel.alphaValue = 0
         panel.makeKeyAndOrderFront(nil)
