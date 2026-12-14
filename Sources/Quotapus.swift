@@ -90,14 +90,17 @@ enum Keychain {
     static func claudeCode() -> Creds? {
         let p = Process(); let pipe = Pipe()
         p.executableURL = URL(fileURLWithPath: "/usr/bin/security")
-        p.arguments = ["find-generic-password", "-s", claudeCodeService, "-w"]
+        // By account name: Claude Code can leave other items under this service (an ended login with
+        // blank tokens under "unknown"), and without -a macOS returns whichever it finds first.
+        p.arguments = ["find-generic-password", "-s", claudeCodeService, "-a", NSUserName(), "-w"]
         p.standardOutput = pipe; p.standardError = FileHandle.nullDevice
         guard (try? p.run()) != nil else { return nil }
         let data = pipe.fileHandleForReading.readDataToEndOfFile(); p.waitUntilExit()
         guard p.terminationStatus == 0,
               let j = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let o = j["claudeAiOauth"] as? [String: Any],
-              let a = o["accessToken"] as? String, let r = o["refreshToken"] as? String else { return nil }
+              let a = o["accessToken"] as? String, let r = o["refreshToken"] as? String,
+              !a.isEmpty, !r.isEmpty else { return nil }   // blank tokens = a login that ended, not a login
         return Creds(access: a, refresh: r, expiresAt: (o["expiresAt"] as? Double) ?? 0, scopes: o["scopes"] as? [String])
     }
 
